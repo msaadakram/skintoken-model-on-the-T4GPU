@@ -28,6 +28,7 @@ Production-ready **NVIDIA T4 (16 GB VRAM, Turing `sm_75`)** adaptation of [VAST-
   - **GPU-vectorized `VocabSwitchingLogitsProcessor`**: precomputed GPU state mask table with a single batched sync per decoding step (bit-for-bit equivalent to upstream FSM).
   - **Precomputed VAE decode queries + batched 4-bone decoding**: computes 54,000-point Fourier positional embeddings & query projections once across all bones instead of repeating per bone.
   - **Vectorized Blender C++ mesh I/O**: uses `calc_loop_triangles()` + `foreach_get` in `extract_mesh()`, caches the imported Blender scene in `bpy_worker.py` to avoid reloading on `use_transfer=true`, and uses `argpartition` + batched vertex-group writes in `make_asset()`.
+  - **Connected Head-to-Tail Skeleton Export**: fixed an upstream duplicate `sons[p].append(i)` bug in [src/rig_package/parser/bpy.py](src/rig_package/parser/bpy.py) so all single-child bone beams link ball-to-ball (`0.0000` gap, `use_connect=True`) with properly oriented local axes instead of floating disconnected stubs.
   - **Crash-isolated headless `bpy` worker ([bpy_worker.py](bpy_worker.py))**: runs Blender 4.5 in a lightweight spawned subprocess without PyTorch/CUDA, eliminating `bpy`+CUDA exit deadlocks and preventing malformed meshes from crashing the GPU server.
 - **Production API & Deployment**:
   - FastAPI endpoints: `GET /health` and `POST /rig` (returns rigged `.glb`, `.gltf`, or `.fbx` directly as `FileResponse`, with automatic temp-file cleanup).
@@ -45,7 +46,7 @@ Production-ready **NVIDIA T4 (16 GB VRAM, Turing `sm_75`)** adaptation of [VAST-
 | `examples/giraffe.glb` | 14,807 verts / 21,636 tris | `num_beams=4`, `attach_animation=true`, GLB | `25.72 s` | `29.27 s` | `1.97 GiB` | 48 joints, 1 animation (144 channels) |
 | `examples/giraffe.glb` | 14,807 verts / 21,636 tris | `num_beams=1`, `output_format=fbx` | `13.30 s` | `16.33 s` | `1.97 GiB` | 29 joints, valid binary FBX |
 | High-poly humanoid `.glb` *(before speedups)* | 351,837 verts / 494,676 tris | `num_beams=10`, `use_transfer=true`, GLB | `22.54 s` | `66.89 s` | `2.26 GiB` | 28 joints, 2 textures |
-| High-poly humanoid `.glb` *(optimized)* | 351,837 verts / 494,676 tris | `num_beams=10`, `do_sample=false`, `use_transfer=true`, GLB | **`17.93 s`** | **`34.96 s`** | `4.28 GiB` | **22 symmetric humanoid joints**, 2 textures |
+| High-poly humanoid `.glb` *(optimized, connected bones)* | 351,837 verts / 494,676 tris | `num_beams=10`, `do_sample=false`, `use_transfer=true`, GLB | **`17.93–22.36 s`** | **`34.96–37.86 s`** | `4.28 GiB` | **22–28 connected joints (`0.0000` chain gap), `98.8–99.0/100 (A+)`**, 2 textures |
 
 - **Startup model load (one-time)**: ~35–38 s (`1.09 GiB` steady-state VRAM, ~2.1 GB RSS).
 
