@@ -546,7 +546,6 @@ def make_asset(
             p = asset.parents[i]
             if p == -1:
                 continue
-            sons[p].append(i)
             d = np.linalg.norm(joints[i] - joints[p])
             if d <= length * 1e-2:
                 max_d = max(length, 1e-5)
@@ -570,7 +569,16 @@ def make_asset(
                         d = d / np.linalg.norm(d)
                     tails[i] = joints[i] + d * length
         if root_tail is False:
-            tails[root_id] = joints[root_id] + np.array([0., 0., length])
+            # Point branching root tail toward mean of children if non-degenerate, else +Z
+            if len(sons[root_id]) > 1:
+                child_center = joints[sons[root_id]].mean(axis=0)
+                d_root = child_center - joints[root_id]
+                if np.linalg.norm(d_root) > 1e-4:
+                    tails[root_id] = joints[root_id] + (d_root / np.linalg.norm(d_root)) * length
+                else:
+                    tails[root_id] = joints[root_id] + np.array([0., 0., length])
+            else:
+                tails[root_id] = joints[root_id] + np.array([0., 0., length])
         bpy.ops.object.armature_add(enter_editmode=True)
         armature = bpy.data.armatures.get('Armature')
         armature_name = asset.armature_name if asset.armature_name is not None else 'Armature'
@@ -598,6 +606,7 @@ def make_asset(
             parent_name: str,
             head: Tuple[float, float, float],
             tail: Tuple[float, float, float],
+            use_connect: bool = False,
         ):
             bone = edit_bones.new(name)
             bone.head = Vector((head[0], head[1], head[2]))
@@ -605,15 +614,22 @@ def make_asset(
             bone.name = name
             parent_bone = edit_bones.get(parent_name)
             bone.parent = parent_bone
-            bone.use_connect = False
+            bone.use_connect = use_connect
             assert not np.isnan(head).any(), f"nan found in head of bone {name}"
             assert not np.isnan(tail).any(), f"nan found in tail of bone {name}"
         
         for u in asset.dfs_order:
             if add_root is False and u==0:
                 continue
-            pname = joint_names[u] if asset.parents[u] == -1 else joint_names[asset.parents[u]]
-            extrude_bone(edit_bones, joint_names[u], pname, joints[u], tails[u])
+            p_idx = int(asset.parents[u])
+            pname = joint_names[u] if p_idx == -1 else joint_names[p_idx]
+            can_connect = (
+                connect_tail_to_unique_child
+                and p_idx != -1
+                and len(sons[p_idx]) == 1
+                and np.linalg.norm(tails[p_idx] - joints[u]) < 1e-4
+            )
+            extrude_bone(edit_bones, joint_names[u], pname, joints[u], tails[u], use_connect=can_connect)
         bpy.ops.object.mode_set(mode='OBJECT')
     
     # 3. if there is skin, set vertex groups
