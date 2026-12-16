@@ -1,0 +1,28 @@
+# Verified T4 (sm_75) dependencies for Python 3.11 (no flash-attn required)
+# Install PyTorch CUDA first:
+#   uv pip install torch==2.7.0 torchvision==0.22.0 torchaudio==2.7.0 --index-url https://download.pytorch.org/whl/cu128
+
+transformers>=4.57.0,<5.0
+diffusers==0.35.2
+bpy>=4.2,<5.0
+python-box
+einops
+omegaconf
+lightning
+addict
+fast-simplification
+trimesh
+open3d
+huggingface_hub
+numpy>=1.26.0
+scipy
+requests
+tqdm
+bottle
+tornado
+gradio
+fastapi
+uvicorn[standard]
+python-multipart
+psutil
+pyngrok

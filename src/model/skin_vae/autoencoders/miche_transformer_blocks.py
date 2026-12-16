@@ -91,32 +91,18 @@ def init_linear(l, stddev):
         nn.init.constant_(l.bias, 0.0)
 
 def flash_attention(q, k, v):
-    with torch.backends.cuda.sdp_kernel(enable_flash=True, enable_math=True, enable_mem_efficient=False):
-        if _use_flash3:
-            out, _ = flash_attn_func(q.contiguous(), k.contiguous(), v.contiguous())
-            # out = flash_attn_func(q, k, v)
-
-            # q_ = q.transpose(1, 2)
-            # k_ = k.transpose(1, 2)
-            # v_ = v.transpose(1, 2)
-
-            # # print(q.shape, k.shape, v.shape)
-            # out_ = F.scaled_dot_product_attention(q_, k_, v_)
-            # out_ = out_.transpose(1, 2)
-
-            # # print(torch.abs(out - out_).mean())
-            # assert torch.abs(out - out_).mean() < 1e-2, f"the error {torch.abs(out - out_).mean()} is  too large"
-
-            # out = out_
-
-            # print("use flash_atten 3")
-        else:
-            q = q.transpose(1, 2)
-            k = k.transpose(1, 2)
-            v = v.transpose(1, 2)
-            out = F.scaled_dot_product_attention(q, k, v)
-            out = out.transpose(1, 2)
-            # print("use flash atten 2")
+    if _use_flash3:
+        out, _ = flash_attn_func(q.contiguous(), k.contiguous(), v.contiguous())
+    else:
+        if k.dtype != q.dtype:
+            k = k.to(q.dtype)
+        if v.dtype != q.dtype:
+            v = v.to(q.dtype)
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+        out = F.scaled_dot_product_attention(q, k, v)
+        out = out.transpose(1, 2)
 
     return out
 

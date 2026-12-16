@@ -329,99 +329,84 @@ def extract_mesh(bones=None):
         matrix_world_rot = m[:3, :3]
         matrix_world_bias = m[:3, 3]
         rot = matrix_world_rot
-        total_vertices = len(obj.data.vertices)
-        vertices = np.zeros((3, total_vertices))
+        mesh_data = obj.data
+        total_vertices = len(mesh_data.vertices)
         if total_bones is not None:
-            skin_weight = np.zeros((total_vertices, total_bones))
+            skin_weight = np.zeros((total_vertices, total_bones), dtype=np.float32)
         else:
-            skin_weight = np.zeros((1, 1))
-        obj_verts = obj.data.vertices
-        obj_group_names = [g.name for g in obj.vertex_groups]
-        faces = []
-        normals = []
-        
-        for polygon in obj.data.polygons:
-            edges = polygon.edge_keys
-            nodes = []
-            adj = {}
-            for edge in edges:
-                if adj.get(edge[0]) is None:
-                    adj[edge[0]] = []
-                adj[edge[0]].append(edge[1])
-                if adj.get(edge[1]) is None:
-                    adj[edge[1]] = []
-                adj[edge[1]].append(edge[0])
-                nodes.append(edge[0])
-                nodes.append(edge[1])
-            normal = polygon.normal
-            nodes = list(set(sorted(nodes)))
-            first = nodes[0]
-            loop = []
-            now = first
-            vis = {}
-            while True:
-                loop.append(now)
-                vis[now] = True
-                if vis.get(adj[now][0]) is None:
-                    now = adj[now][0]
-                elif vis.get(adj[now][1]) is None:
-                    now = adj[now][1]
-                else:
-                    break
-            for (second, third) in zip(loop[1:], loop[2:]):
-                faces.append((first, second, third))
-                normals.append(rot @ normal)
-        faces = np.array(faces, dtype=np.int32)
-        normals = np.array(normals, dtype=np.float32)
-        
-        coords = np.array([v.co for v in obj_verts])
-        rot_np = np.array(rot)
-        coords = (rot_np @ coords.T).T + matrix_world_bias
-        vertices[0:3, :coords.shape[0]] = coords.T
-        
-        # extract skin
+            skin_weight = np.zeros((1, 1), dtype=np.float32)
+
+        # Fast C++ mesh extraction via foreach_get + calc_loop_triangles
+        coords_flat = np.empty(total_vertices * 3, dtype=np.float32)
+        mesh_data.vertices.foreach_get("co", coords_flat)
+        coords = coords_flat.reshape(total_vertices, 3).astype(np.float64)
+        rot_np = np.asarray(rot, dtype=np.float64)
+        vertices = coords @ rot_np.T + matrix_world_bias
+
+        mesh_data.calc_loop_triangles()
+        n_tris = len(mesh_data.loop_triangles)
+        faces_flat = np.empty(n_tris * 3, dtype=np.int32)
+        mesh_data.loop_triangles.foreach_get("vertices", faces_flat)
+        faces = faces_flat.reshape(n_tris, 3)
+
+        tri_normals_flat = np.empty(n_tris * 3, dtype=np.float32)
+        mesh_data.loop_triangles.foreach_get("normal", tri_normals_flat)
+        normals = (tri_normals_flat.reshape(n_tris, 3).astype(np.float64) @ rot_np.T).astype(np.float32)
+
+        # extract skin in a single pass when bones are present
         if bones is not None:
-            vg_lut = {}
-            for v in obj_verts:
-                for g in v.groups:
-                    vg_lut[(v.index, g.group)] = g.weight
-            
+            obj_verts = mesh_data.vertices
+            obj_group_map = {g.name: g.index for g in obj.vertex_groups}
+            gidx_to_col = {}
             for bone in bones:
-                if bone.name not in obj_group_names:
-                    continue
-                gidx = obj.vertex_groups[bone.name].index
-                col = index[bone.name]
+                gidx = obj_group_map.get(bone.name)
+                if gidx is not None:
+                    gidx_to_col[gidx] = index[bone.name]
+            if gidx_to_col:
                 for v in obj_verts:
-                    w = vg_lut.get((v.index, gidx))
-                    if w is not None:
-                        skin_weight[v.index, col] = w
-        
-        vertices = vertices.T
+                    vi = v.index
+                    for g in v.groups:
+                        col = gidx_to_col.get(g.group)
+                        if col is not None:
+                            skin_weight[vi, col] = g.weight
+
         # determine the orientation of the face normal
         v0 = vertices[faces[:, 0]]
         v1 = vertices[faces[:, 1]]
         v2 = vertices[faces[:, 2]]
-        cross = np.cross(v1-v0, v2-v0)
+        cross = np.cross(v1 - v0, v2 - v0)
         dot = np.einsum("ij,ij->i", cross, normals)
-        correct_faces = faces.copy()
+        correct_faces = faces
         mask = dot < 0
-        correct_faces[mask, 1], correct_faces[mask, 2] = faces[mask, 2], faces[mask, 1]
-        
+        if np.any(mask):
+            correct_faces = faces.copy()
+            correct_faces[mask, 1], correct_faces[mask, 2] = faces[mask, 2], faces[mask, 1]
+
         mesh_names_list.append(obj.name)
         vertices_list.append(vertices)
-        faces_list.append(correct_faces+cur_vertex_bias) # add bias to faces
+        faces_list.append(correct_faces + cur_vertex_bias) # add bias to faces
         if total_bones is not None:
             skin_list.append(skin_weight)
         cur_vertex_bias += len(vertices)
         cur_face_bias += len(faces)
         vertex_bias.append(cur_vertex_bias)
         face_bias.append(cur_face_bias)
-    
+
     vertices = np.vstack(vertices_list)
     faces = np.vstack(faces_list)
-    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False, maintain_order=True)
-    vertex_normals = mesh.vertex_normals
-    face_normals = mesh.face_normals
+    # Fast vectorized face & area-weighted vertex normals (matches trimesh)
+    v0 = vertices[faces[:, 0]]
+    v1 = vertices[faces[:, 1]]
+    v2 = vertices[faces[:, 2]]
+    cross_all = np.cross(v1 - v0, v2 - v0)
+    cross_norms = np.linalg.norm(cross_all, axis=1, keepdims=True)
+    face_normals = cross_all / np.maximum(cross_norms, 1e-12)
+    vn = np.zeros_like(vertices, dtype=np.float64)
+    np.add.at(vn, faces[:, 0], cross_all)
+    np.add.at(vn, faces[:, 1], cross_all)
+    np.add.at(vn, faces[:, 2], cross_all)
+    vn_norms = np.linalg.norm(vn, axis=1, keepdims=True)
+    vertex_normals = vn / np.maximum(vn_norms, 1e-12)
     
     return {
         'mesh_names': np.array(mesh_names_list),
@@ -646,22 +631,58 @@ def make_asset(
             ob.select_set(True)
             armature_b.select_set(True)
             bpy.ops.object.parent_set(type='ARMATURE_NAME')
-            # sparsify
-            argsorted = np.argsort(-skin, axis=1)
-            vertex_group_reweight = skin[np.arange(skin.shape[0])[..., None], argsorted]
-            group_per_vertex = min(group_per_vertex, skin.shape[1])
-            if group_per_vertex == -1:
-                group_per_vertex = vertex_group_reweight.shape[-1]
+            # sparsify top-k influences per vertex using O(N*J) argpartition
+            num_verts_i, num_joints_i = skin.shape
+            k = num_joints_i if group_per_vertex == -1 else min(group_per_vertex, num_joints_i)
+            if k < num_joints_i:
+                top_idx = np.argpartition(-skin, k - 1, axis=1)[:, :k]
+                top_w = np.take_along_axis(skin, top_idx, axis=1)
+            else:
+                top_idx = np.broadcast_to(np.arange(num_joints_i, dtype=np.int32), (num_verts_i, num_joints_i))
+                top_w = skin.copy()
+            # zero out negligible noise weights before normalizing
+            top_w = np.where(top_w > 1e-5, top_w, 0.0)
             if not do_not_normalize:
-                vertex_group_reweight = vertex_group_reweight / vertex_group_reweight[..., :group_per_vertex].sum(axis=1)[...,None]
-            # clean vertex groups first in case skin exists
-            for name in joint_names:
-                ob.vertex_groups[name].remove(range(990))
-            for v, w in enumerate(skin):
-                for ii in range(group_per_vertex):
-                    j = argsorted[v, ii]
-                    n = joint_names[j]
-                    ob.vertex_groups[n].add([v], vertex_group_reweight[v, ii], 'REPLACE')
+                denom = np.maximum(top_w.sum(axis=1, keepdims=True), 1e-8)
+                top_w = top_w / denom
+            # clean vertex groups first in case skin exists & cache handles
+            num_ob_verts = len(ob.data.vertices)
+            vgs = [ob.vertex_groups[name] for name in joint_names]
+            if len(ob.vertex_groups) > 0:
+                all_idx = range(num_ob_verts)
+                for vg in vgs:
+                    vg.remove(all_idx)
+            # Fast assignment: batch rigid (weight >= 0.9999) vertices per bone in one C call
+            # and quantize remaining weights only at 1e-4 precision? No - keep exact float
+            # precision for blended vertices, while batching rigid 1.0 vertices per bone.
+            rigid_mask = top_w >= 0.9999
+            if np.any(rigid_mask):
+                r_rows, r_cols = np.where(rigid_mask)
+                r_joints = top_idx[r_rows, r_cols]
+                order = np.argsort(r_joints, kind="mergesort")
+                r_joints_s = r_joints[order]
+                r_rows_s = r_rows[order]
+                uniq_j, starts = np.unique(r_joints_s, return_index=True)
+                ends = np.append(starts[1:], len(r_joints_s))
+                for uj, st, en in zip(uniq_j.tolist(), starts.tolist(), ends.tolist()):
+                    vgs[uj].add(r_rows_s[st:en].tolist(), 1.0, 'REPLACE')
+            # Assign blended vertices (0 < w < 0.9999) with cached vg.add method
+            blend_mask = (top_w > 0.0) & (~rigid_mask)
+            if np.any(blend_mask):
+                b_rows, b_cols = np.where(blend_mask)
+                b_joints = top_idx[b_rows, b_cols]
+                b_weights = top_w[b_rows, b_cols]
+                # Sort by joint so each vg is touched contiguously (better cache locality)
+                order = np.argsort(b_joints, kind="mergesort")
+                b_joints_s = b_joints[order]
+                b_rows_s = b_rows[order]
+                b_weights_s = b_weights[order]
+                uniq_j, starts = np.unique(b_joints_s, return_index=True)
+                ends = np.append(starts[1:], len(b_joints_s))
+                for uj, st, en in zip(uniq_j.tolist(), starts.tolist(), ends.tolist()):
+                    vg_add = vgs[uj].add
+                    for vi, wi in zip(b_rows_s[st:en].tolist(), b_weights_s[st:en].tolist()):
+                        vg_add([vi], wi, 'REPLACE')
     
     def to_matrix(x: ndarray):
         return Matrix((x[0, :], x[1, :], x[2, :], x[3, :]))

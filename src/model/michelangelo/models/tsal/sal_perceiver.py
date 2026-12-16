@@ -506,10 +506,11 @@ class AlignedShapeLatentPerceiver(ShapeAsLatentPerceiver):
                  residual_kl: bool = False,
                 ):
 
+        from ....utils import get_compute_dtype
         MAP_DTYPE = {
             'float32': torch.float32,
             'float16': torch.float16,
-            'bfloat16': torch.bfloat16,
+            'bfloat16': get_compute_dtype(),
         }
         if dtype is not None:
             dtype = MAP_DTYPE[dtype]
@@ -661,10 +662,11 @@ class ShapeAsLatentPerceiverEncoder(ShapeAsLatentModule):
         super().__init__()
 
 
+        from ....utils import get_compute_dtype
         MAP_DTYPE = {
             'float32': torch.float32,
             'float16': torch.float16,
-            'bfloat16': torch.bfloat16,
+            'bfloat16': get_compute_dtype(),
         }
 
         if dtype is not None and isinstance(dtype, str):

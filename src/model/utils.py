@@ -1,4 +1,57 @@
+import os
 import torch
+import torch.nn.functional as F
+
+
+def get_compute_dtype() -> torch.dtype:
+    """Return float16 on pre-Ampere GPUs (e.g. T4 sm_75) or when forced via env."""
+    forced = os.environ.get("SKINTOKENS_DTYPE", "").lower()
+    if forced in ("fp16", "float16"):
+        return torch.float16
+    if forced in ("bf16", "bfloat16"):
+        return torch.bfloat16
+    if forced in ("fp32", "float32"):
+        return torch.float32
+    if torch.cuda.is_available():
+        major, _ = torch.cuda.get_device_capability()
+        if major < 8:
+            return torch.float16
+        return torch.bfloat16
+    return torch.float32
+
+
+def get_attn_implementation() -> str:
+    """Return 'sdpa' on pre-Ampere GPUs or when flash_attn is unavailable."""
+    forced = os.environ.get("SKINTOKENS_ATTN", "").lower()
+    if forced:
+        return forced
+    if torch.cuda.is_available():
+        major, _ = torch.cuda.get_device_capability()
+        if major < 8:
+            return "sdpa"
+    try:
+        import flash_attn  # noqa: F401
+        return "flash_attention_2"
+    except Exception:
+        return "sdpa"
+
+
+def sdpa_flash_attn_func(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
+    """Drop-in SDPA fallback with flash_attn_func (B, L, H, D) signature."""
+    if k.dtype != q.dtype:
+        k = k.to(q.dtype)
+    if v.dtype != q.dtype:
+        v = v.to(q.dtype)
+    q = q.permute(0, 2, 1, 3)  # (B, H, L, D)
+    k = k.permute(0, 2, 1, 3)
+    v = v.permute(0, 2, 1, 3)
+    if q.shape[1] != k.shape[1]:
+        repeat_factor = q.shape[1] // k.shape[1]
+        k = k.repeat_interleave(repeat_factor, dim=1)
+        v = v.repeat_interleave(repeat_factor, dim=1)
+    out = F.scaled_dot_product_attention(q, k, v)
+    return out.permute(0, 2, 1, 3), None  # (B, L, H, D)
+
 
 def fps(
     x: torch.Tensor,
@@ -38,11 +91,11 @@ def fps(
         num_samples = min(num_samples, num_points)
 
         if random_start:
-            farthest = torch.randint(num_points, (1,), device=x.device).item()
+            farthest = torch.randint(num_points, (), device=x.device, dtype=torch.long)
         else:
-            farthest = 0
+            farthest = torch.zeros((), device=x.device, dtype=torch.long)
 
-        distances = torch.full((num_points,), float("inf"), device=x.device)
+        distances = torch.full((num_points,), float("inf"), device=x.device, dtype=points.dtype)
         selected_local = torch.empty(num_samples, dtype=torch.long, device=x.device)
 
         for i in range(num_samples):
@@ -50,7 +103,7 @@ def fps(
             centroid = points[farthest]
             dist = torch.sum((points - centroid) ** 2, dim=-1)
             distances = torch.minimum(distances, dist)
-            farthest = torch.argmax(distances).item()
+            farthest = torch.argmax(distances)
 
         global_indices = torch.nonzero(mask, as_tuple=False).squeeze(-1)[selected_local]
         sampled_indices.append(global_indices)

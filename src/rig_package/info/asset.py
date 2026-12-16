@@ -748,7 +748,7 @@ class Asset():
         if sampled_vertices is not None and vertices is not None and sampled_skin is not None:
             tree = cKDTree(sampled_vertices)
             k = min(8, sampled_vertices.shape[0])
-            distances, indices = tree.query(vertices, k=k)
+            distances, indices = tree.query(vertices, k=k, workers=-1)
             if k == 1:
                 skin = sampled_skin[indices]
             else:

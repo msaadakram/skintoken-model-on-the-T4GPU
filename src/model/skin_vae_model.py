@@ -14,14 +14,18 @@ from src.rig_package.info.asset import Asset
 
 from .spec import ModelSpec, ModelInput, VaeInput
 from .skin_vae.autoencoders import SkinFSQCVAEModel
+from .utils import get_compute_dtype, sdpa_flash_attn_func
 
 try:
     from flash_attn_interface import flash_attn_func # type: ignore
-except Exception as e:
-    from flash_attn.flash_attn_interface import flash_attn_func as _flash_attn_func
-    def flash_attn_func(*args, **kwargs):
-        res = _flash_attn_func(*args, **kwargs)
-        return res, None
+except Exception:
+    try:
+        from flash_attn.flash_attn_interface import flash_attn_func as _flash_attn_func
+        def flash_attn_func(*args, **kwargs):
+            res = _flash_attn_func(*args, **kwargs)
+            return res, None
+    except Exception:
+        flash_attn_func = sdpa_flash_attn_func
 
 class Perceiver(nn.Module):
     def __init__(self, channels, out_tokens, num_heads=8):
@@ -40,7 +44,7 @@ class Perceiver(nn.Module):
         v = self.v_proj(x)  # [B, N, C]
         q_repeated = self.q_vec.repeat(B, 1, 1, 1)
         
-        q = q_repeated.view(B, -1, self.num_heads, self.head_dim).type(torch.bfloat16)
+        q = q_repeated.view(B, -1, self.num_heads, self.head_dim).to(dtype=k.dtype)
         k = k.view(B, -1, self.num_heads, self.head_dim)
         v = v.view(B, -1, self.num_heads, self.head_dim)
 
@@ -84,7 +88,7 @@ class SkinVAEModel(ModelSpec):
     def encode(self, vae_input: VaeInput, num_tokens: int=4, j: int=0, full: bool=False, encode_repeat: int=4, return_cond: bool=True):
         raise NotImplementedError()
 
-    def decode(self, z: Tensor, sampled_cond: Tensor, cond_tokens: Tensor, full: bool=False, encode_repeat: int=4) -> Tensor:
+    def decode(self, z: Tensor, sampled_cond: Tensor, cond_tokens: Tensor, full: bool=False, encode_repeat: int=4, precomputed_q: Tensor|None=None) -> Tensor:
         assert z.shape[0] == sampled_cond.shape[0] == cond_tokens.shape[0]
         if full:
             l = z.shape[0]
@@ -95,13 +99,14 @@ class SkinVAEModel(ModelSpec):
                     _z = self.up_perceiver(z[i:t])
                 else:
                     _z = z[i:t]
-                logits = self.model._decode(z=_z, cond=cond_tokens[i:t], sampled_points=sampled_cond[i:t])
+                pq = precomputed_q[i:t] if precomputed_q is not None else None
+                logits = self.model._decode(z=_z, cond=cond_tokens[i:t], sampled_points=sampled_cond[i:t], precomputed_q=pq)
                 s.append(logits)
             return torch.cat(s, dim=0)
         else:
             if self.sample_tokens != self.compress_tokens:
                 z = self.up_perceiver(z)
-            logits = self.model._decode(z=z, cond=cond_tokens, sampled_points=sampled_cond)
+            logits = self.model._decode(z=z, cond=cond_tokens, sampled_points=sampled_cond, precomputed_q=precomputed_q)
             return logits
 
     def get_loss_dict(
@@ -136,7 +141,7 @@ class SkinVAEModel(ModelSpec):
             uniform_skin=uniform_skin,
         )
     
-    @torch.autocast(device_type='cuda', dtype=torch.bfloat16)
+    @torch.autocast(device_type='cuda', dtype=get_compute_dtype())
     def training_step(self, batch: Dict) -> Dict:
         raise NotImplementedError()
     
@@ -171,7 +176,7 @@ class SkinVAEModel(ModelSpec):
     def forward(self, batch: Dict) -> Dict:
         return self.training_step(batch=batch)
 
-    @torch.autocast('cuda', dtype=torch.bfloat16)
+    @torch.autocast('cuda', dtype=get_compute_dtype())
     def predict_step(self, batch: Dict) -> Dict:
         vertices: Tensor = batch['vertices'].float() # (B, N, 3)
         num_bones: List[int] = batch['num_bones']

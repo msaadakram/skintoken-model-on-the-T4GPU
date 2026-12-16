@@ -16,6 +16,7 @@ from .skin_vae_model import SkinVAEModel
 from .skin_vae.autoencoders import SkinFSQCVAEModel
 from .spec import ModelSpec, ModelInput, VaeInput, TokenRigResult
 from .parse_encoder import MAP_MESH_ENCODER, get_mesh_encoder
+from .utils import get_compute_dtype, get_attn_implementation, sdpa_flash_attn_func
 
 from ..rig_package.info.asset import Asset
 from ..tokenizer.spec import Tokenizer
@@ -24,41 +25,209 @@ from ..tokenizer.parse import get_tokenizer
 
 try:
     from flash_attn_interface import flash_attn_func # type: ignore
-except Exception as e:
-    from flash_attn.flash_attn_interface import flash_attn_func as _flash_attn_func
-    def flash_attn_func(*args, **kwargs):
-        res = _flash_attn_func(*args, **kwargs)
-        return res, None
+except Exception:
+    try:
+        from flash_attn.flash_attn_interface import flash_attn_func as _flash_attn_func
+        def flash_attn_func(*args, **kwargs):
+            res = _flash_attn_func(*args, **kwargs)
+            return res, None
+    except Exception:
+        flash_attn_func = sdpa_flash_attn_func
 
 class VocabSwitchingLogitsProcessor(LogitsProcessor):
+    """GPU-vectorized vocab switching processor with precomputed state masks.
+
+    Eliminates per-beam GPU->CPU syncs and per-step mask allocations/uploads
+    while remaining bit-for-bit identical to the original finite-state machine.
+    """
+
+    _STATE_BOS = 0
+    _STATE_CLS_PART_JOINT = 1
+    _STATE_PART_JOINT = 2
+    _STATE_JOINT = 3
+    _STATE_BRANCH_PART_JOINT = 4
+    _STATE_SKIN = 5
+    _STATE_EOS = 6
+
     def __init__(self, tokenizer: Tokenizer, switch_token_id, eos_token_id, tokens_per_skin, init):
         # make sure all skin tokens > switch_token_id
         self.tokenizer = tokenizer
-        self.switch_token_id = switch_token_id
-        self.eos_token_id = eos_token_id
-        self.tokens_per_skin = tokens_per_skin
+        self.switch_token_id = int(switch_token_id)
+        self.eos_token_id = int(eos_token_id)
+        self.tokens_per_skin = int(tokens_per_skin)
         self.init = init
+        self.init_list = init.detach().cpu().tolist()
+        self._mask_table: Tensor | None = None
+
+        # Fast-path attributes for TokenizerPart
+        self._fast_part = hasattr(tokenizer, "num_discrete") and hasattr(tokenizer, "token_id_branch")
+        if self._fast_part:
+            self._num_discrete = int(tokenizer.num_discrete)
+            self._bos = int(tokenizer.token_id_bos)
+            self._eos_skel = int(tokenizer.token_id_eos)
+            self._branch = int(tokenizer.token_id_branch)
+            self._spring = int(tokenizer.token_id_spring)
+            self._cls_none = int(tokenizer.token_id_cls_none)
+            self._cls_vals = set(int(v) for v in tokenizer.cls_token_id.values())
+            self._part_vals = set(int(v) for v in tokenizer.parts_token_id.values())
+
+    def _build_mask_table(self, vocab_size: int, device: torch.device, dtype: torch.dtype) -> Tensor:
+        neg_inf = float("-inf")
+        table = torch.full((7, vocab_size), neg_inf, device=device, dtype=dtype)
+        joints = list(range(self._num_discrete))
+        parts = [self._spring, *self._part_vals]
+        clss = [self._cls_none, *self._cls_vals]
+
+        table[self._STATE_BOS, self._bos] = 0.0
+        table[self._STATE_CLS_PART_JOINT, clss + parts + joints] = 0.0
+        table[self._STATE_PART_JOINT, parts + joints + [self._eos_skel]] = 0.0
+        table[self._STATE_JOINT, joints] = 0.0
+        table[self._STATE_BRANCH_PART_JOINT, joints + parts + [self._branch, self._eos_skel]] = 0.0
+        table[self._STATE_SKIN, self.switch_token_id:] = 0.0
+        table[self._STATE_SKIN, self.eos_token_id] = neg_inf
+        table[self._STATE_EOS, self.eos_token_id] = 0.0
+        return table
+
+    def _classify_sequence(self, seq: List[int]) -> int:
+        # Pure-Python int FSM matching TokenizerPart.next_posible_token & bones_in_sequence exactly
+        num_discrete = self._num_discrete
+        bos = self._bos
+        eos_skel = self._eos_skel
+        branch = self._branch
+        cls_none = self._cls_none
+        cls_vals = self._cls_vals
+        switch_id = self.switch_token_id
+
+        length = len(seq)
+        # Check if switch_token_id has appeared
+        where = -1
+        for idx, tok in enumerate(seq):
+            if tok == switch_id:
+                where = idx
+                break
+
+        if where != -1:
+            # Count bones up to eos_skel (identical to TokenizerPart.bones_in_sequence)
+            bones = 0
+            is_branch = False
+            state = 0  # 0=bos,1=cls_or_part_or_joint,2=part_or_joint,3=j2,4=j3,5=b_p_j,6=j1
+            for tok in seq:
+                if state == 0:
+                    state = 1
+                elif state == 1:
+                    if tok < num_discrete:
+                        state = 3
+                    elif tok == cls_none or tok in cls_vals:
+                        state = 2
+                    else:
+                        state = 6
+                elif state == 2:
+                    if tok < num_discrete:
+                        state = 3
+                    else:
+                        state = 2
+                elif state == 3:
+                    state = 4
+                elif state == 4:
+                    if not is_branch:
+                        bones += 1
+                    is_branch = False
+                    state = 5
+                elif state == 5:
+                    if tok == branch:
+                        state = 6
+                        is_branch = True
+                    elif tok < num_discrete:
+                        state = 3
+                    else:
+                        state = 6
+                else:  # state == 6
+                    state = 3
+                if tok == eos_skel:
+                    break
+            if (length - where) == bones * self.tokens_per_skin:
+                return self._STATE_EOS
+            return self._STATE_SKIN
+
+        if length == 0:
+            return self._STATE_BOS
+        state = 0
+        for tok in seq:
+            if state == 0:
+                state = 1
+            elif state == 1:
+                if tok < num_discrete:
+                    state = 3
+                elif tok == cls_none or tok in cls_vals:
+                    state = 2
+                else:
+                    state = 6
+            elif state == 2:
+                if tok < num_discrete:
+                    state = 3
+                else:
+                    state = 2
+            elif state == 3:
+                state = 4
+            elif state == 4:
+                state = 5
+            elif state == 5:
+                if tok == branch:
+                    state = 6
+                elif tok < num_discrete:
+                    state = 3
+                else:
+                    state = 6
+            else:
+                state = 3
+
+        if state == 0:
+            return self._STATE_BOS
+        if state == 1:
+            return self._STATE_CLS_PART_JOINT
+        if state == 2:
+            return self._STATE_PART_JOINT
+        if state == 5:
+            return self._STATE_BRANCH_PART_JOINT
+        return self._STATE_JOINT  # states 3, 4, 6 all allow joints only
 
     def __call__(self, input_ids: Tensor, scores: FloatTensor) -> FloatTensor:
-        # input_ids shape: (batch_size, seq_len)
-        for batch_idx, sequence in enumerate(input_ids):
-            mask = torch.full_like(scores[batch_idx], float('-inf'))
-            sequence = torch.cat([self.init, sequence])
-            length = len(sequence)
-            if self.switch_token_id in sequence:
-                mask[self.switch_token_id:] = 0
-                where = torch.where(sequence == self.switch_token_id)[0][:1]
-                J = self.tokenizer.bones_in_sequence(ids=sequence.detach().cpu().numpy())
-                if (length-where) == J*self.tokens_per_skin:
-                    mask[:] = float('-inf')
-                    mask[self.eos_token_id] = 0
+        if not self._fast_part:
+            # Generic fallback for non-TokenizerPart tokenizers
+            for batch_idx, sequence in enumerate(input_ids):
+                mask = torch.full_like(scores[batch_idx], float('-inf'))
+                sequence = torch.cat([self.init, sequence])
+                length = len(sequence)
+                if self.switch_token_id in sequence:
+                    mask[self.switch_token_id:] = 0
+                    where = torch.where(sequence == self.switch_token_id)[0][:1]
+                    J = self.tokenizer.bones_in_sequence(ids=sequence.detach().cpu().numpy())
+                    if (length - where) == J * self.tokens_per_skin:
+                        mask[:] = float('-inf')
+                        mask[self.eos_token_id] = 0
+                    else:
+                        mask[self.eos_token_id] = float('-inf')
                 else:
-                    mask[self.eos_token_id] = float('-inf')
-            else:
-                tokens = self.tokenizer.next_posible_token(ids=sequence.detach().cpu().numpy())
-                mask[tokens] = 0
-            scores[batch_idx] = scores[batch_idx] + mask
-        return scores
+                    tokens = self.tokenizer.next_posible_token(ids=sequence.detach().cpu().numpy())
+                    mask[tokens] = 0
+                scores[batch_idx] = scores[batch_idx] + mask
+            return scores
+
+        vocab_size = scores.shape[-1]
+        if (
+            self._mask_table is None
+            or self._mask_table.device != scores.device
+            or self._mask_table.dtype != scores.dtype
+            or self._mask_table.shape[1] != vocab_size
+        ):
+            self._mask_table = self._build_mask_table(vocab_size, scores.device, scores.dtype)
+
+        # Single batched GPU->CPU transfer for all beams
+        batch_seqs = input_ids.detach().cpu().tolist()
+        init_list = self.init_list
+        state_indices = [self._classify_sequence(init_list + seq) for seq in batch_seqs]
+        idx_tensor = torch.tensor(state_indices, device=scores.device, dtype=torch.long)
+        return scores + self._mask_table.index_select(0, idx_tensor)
 
 class TokenRig(ModelSpec):
 
@@ -77,7 +246,11 @@ class TokenRig(ModelSpec):
         self.skin_warmup_start_epoch: int = cfg.get('skin_warmup_start_epoch', 0)
         self.skin_warmup_end_epoch: int = cfg.get('skin_warmup_end_epoch', -1)
 
-        self.vae = SkinVAEModel.load_from_system_checkpoint(cfg['pretrained_vae']).to(torch.bfloat16)
+        compute_dtype = get_compute_dtype()
+        attn_impl = get_attn_implementation()
+        self.compute_dtype = compute_dtype
+
+        self.vae = SkinVAEModel.load_from_system_checkpoint(cfg['pretrained_vae']).to(compute_dtype)
         for param in self.vae.parameters():
             param.requires_grad_(False)
         self.vae.eval()
@@ -88,7 +261,7 @@ class TokenRig(ModelSpec):
             isinstance(self.mesh_encoder, MAP_MESH_ENCODER.michelangelo) or
             isinstance(self.mesh_encoder, MAP_MESH_ENCODER.michelangelo_encoder)
         )
-        self.mesh_encoder = self.mesh_encoder.to(torch.bfloat16)
+        self.mesh_encoder = self.mesh_encoder.to(compute_dtype)
         
         self.tokenizer: Tokenizer = get_tokenizer(**tokenizer_config)
         # (tokenizer codebook, fsq vae codebook)
@@ -103,15 +276,25 @@ class TokenRig(ModelSpec):
             _d['pretrained_model_name_or_path'] = str(LLM_LOCAL_DIR)
         llm_config = AutoConfig.from_pretrained(**_d)
         self.vocab_size = self.tokenizer.vocab_size + self.vae.vocab_size + 1
-        llm_config.torch_dtype = torch.bfloat16
+        llm_config.torch_dtype = compute_dtype
         llm_config.pre_norm = True
         self.llm_config = llm_config
-        self.transformer = AutoModelForCausalLM.from_config(config=llm_config, attn_implementation="flash_attention_2").to(torch.bfloat16)
+        prev_dtype = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(compute_dtype)
+            self.transformer = AutoModelForCausalLM.from_config(
+                config=llm_config,
+                attn_implementation=attn_impl,
+                torch_dtype=compute_dtype,
+            )
+        finally:
+            torch.set_default_dtype(prev_dtype)
+        self.transformer = self.transformer.to(compute_dtype)
         
         self.output_proj = nn.Sequential(
             nn.Linear(self.mesh_encoder.width, self.hidden_size),
             nn.RMSNorm(self.hidden_size),
-        ).to(torch.bfloat16)
+        ).to(compute_dtype)
         
         init_scale = cfg.get('init_scale', None)
         if init_scale is not None:
@@ -147,7 +330,7 @@ class TokenRig(ModelSpec):
         rate = (self.global_step-start_steps) / (end_steps-start_steps)
         return min(max((1.0-math.cos(math.pi * rate))/2, 0), 1)
 
-    @torch.autocast(device_type='cuda', dtype=torch.bfloat16)
+    @torch.autocast(device_type='cuda', dtype=get_compute_dtype())
     def training_step(self, batch: Dict) -> Dict:
         raise NotImplementedError()
     
@@ -191,7 +374,7 @@ class TokenRig(ModelSpec):
             start_tokens_list.append(start_tokens)
         return start_tokens_list
     
-    @torch.autocast(device_type='cuda', dtype=torch.bfloat16)
+    @torch.autocast(device_type='cuda', dtype=get_compute_dtype())
     def generate(
         self,
         vertices: Tensor,
@@ -272,6 +455,7 @@ class TokenRig(ModelSpec):
             tokenizer=self.tokenizer,
             tokens_per_skin=self.tokens_per_skin,
             vae=self.vae,
+            encode_repeat=4,
         )
         res.skin_pred = d['skin_pred']
         res.detokenize_output = d['detokenize_output']
@@ -569,6 +753,8 @@ def decode(
         }
     cond = cond.unsqueeze(0)
     cond_latents = cond_latents.unsqueeze(0)
+    # Precompute point-cloud query embeddings & projection ONCE across all J bones
+    precomputed_q = vae.model.precompute_decode_queries(cond, dtype=cond_latents.dtype)
     skin = []
     g = tokens_per_skin * encode_repeat
     for s in range(0, J*tokens_per_skin, g):
@@ -578,7 +764,12 @@ def decode(
         b = (t-s)//tokens_per_skin
         z = vae.model.FSQ.indices_to_codes(indices).reshape(b, tokens_per_skin, -1)
         # (b, n, 1)
-        logits = vae.decode(z=z, sampled_cond=cond.repeat(b, 1, 1), cond_tokens=cond_latents.repeat(b, 1, 1))
+        logits = vae.decode(
+            z=z,
+            sampled_cond=cond.expand(b, -1, -1),
+            cond_tokens=cond_latents.expand(b, -1, -1),
+            precomputed_q=precomputed_q.expand(b, -1, -1),
+        )
         skin_pred = logits.reshape(b, logits.shape[1]).permute(1, 0)
         skin.append(skin_pred)
     skin = torch.concat(skin, dim=1).float()

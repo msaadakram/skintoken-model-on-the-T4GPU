@@ -63,6 +63,7 @@ uv.lock
 # Jupyter
 .ipynb_checkpoints/
 *.ipynb
+!SkinTokens_T4_Colab.ipynb
 
 # Logs
 wandb/

@@ -267,11 +267,22 @@ class SkinFSQCVAEModel(ModelMixin, ConfigMixin):
 
         return x, cond
 
+    def precompute_decode_queries(
+        self,
+        sampled_points: torch.Tensor,
+        dtype: Optional[torch.dtype] = None,
+    ) -> torch.Tensor:
+        queries = sampled_points.to(dtype=dtype) if dtype is not None else sampled_points
+        positions, features = queries[..., :3], queries[..., 3:]
+        embedded = torch.cat([self.embedder(positions), features], dim=-1)
+        return self.decoder.proj_query(embedded)
+
     def _decode(
         self, z: torch.Tensor,
         cond: torch.Tensor,
         sampled_points: torch.Tensor,
         num_chunks: Optional[int] = None,
+        precomputed_q: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         xyz_samples = sampled_points
         z = self.post_quant(torch.cat([z, cond], dim=1))
@@ -279,6 +290,19 @@ class SkinFSQCVAEModel(ModelMixin, ConfigMixin):
         num_points = xyz_samples.shape[1]
         if num_chunks is None:
             num_chunks = num_points
+
+        if precomputed_q is not None:
+            kv_cache = None
+            dec = []
+            for i in range(0, num_points, num_chunks):
+                out, kv_cache = self.decoder(
+                    z,
+                    queries=None,
+                    kv_cache=kv_cache,
+                    precomputed_q=precomputed_q[:, i:i + num_chunks, :],
+                )
+                dec.append(out)
+            return torch.cat(dec, dim=1)
 
         queries = sampled_points.to(z.device, dtype=z.dtype)
         positions, features = (

@@ -233,8 +233,9 @@ class Tripo2Decoder(nn.Module):
     def forward(
         self,
         sample: torch.Tensor,
-        queries: torch.Tensor,
+        queries: Optional[torch.Tensor],
         kv_cache: Optional[torch.Tensor] = None,
+        precomputed_q: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if kv_cache is None:
             hidden_states = sample
@@ -242,7 +243,7 @@ class Tripo2Decoder(nn.Module):
                 hidden_states = block(hidden_states)
             kv_cache = hidden_states
         # query grid logits by cross attention
-        q = self.proj_query(queries)
+        q = precomputed_q if precomputed_q is not None else self.proj_query(queries)
         if self.is_miche:
             l = self.blocks[-1](q, kv_cache)
         else:

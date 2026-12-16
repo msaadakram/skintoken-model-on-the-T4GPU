@@ -73,11 +73,12 @@ def get_model(
     model = TokenRig.load_from_system_checkpoint(checkpoint_path=ckpt_path)
     if hf_path is not None:
         from transformers import AutoModel
+        from ..model.utils import get_compute_dtype, get_attn_implementation
         a = AutoModel.from_pretrained(
             hf_path,
             local_files_only=True,
-            _attn_implementation="flash_attention_2",
-            torch_dtype=torch.bfloat16,
+            attn_implementation=get_attn_implementation(),
+            torch_dtype=get_compute_dtype(),
         )
         model.transformer.model.load_state_dict(a.state_dict())
 

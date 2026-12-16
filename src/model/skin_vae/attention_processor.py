@@ -12,8 +12,12 @@ from torch import nn
 
 try:
     from flash_attn_interface import flash_attn_func
-except Exception as e:
+except Exception:
     def flash_attn_func(q, k, v):
+        if k.dtype != q.dtype:
+            k = k.to(q.dtype)
+        if v.dtype != q.dtype:
+            v = v.to(q.dtype)
         q = q.permute(0, 2, 1, 3)  # (B, H, L, D)
         k = k.permute(0, 2, 1, 3)
         v = v.permute(0, 2, 1, 3)
